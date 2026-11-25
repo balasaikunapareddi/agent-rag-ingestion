@@ -148,7 +148,15 @@ class RagAgent:
         return self._finalize(question, str(result))
 
     async def _ask_async(self, question: str) -> str:
-        handler = self._agent.run(user_msg=question, max_iterations=10)
+        handler = self._agent.run(
+            user_msg=question,
+            max_iterations=16,
+            # If the model keeps searching without concluding (common on
+            # unanswerable questions), generate a final response from the
+            # retrieved context instead of raising; _finalize still forces
+            # the refusal when nothing was actually retrieved.
+            early_stopping_method="generate",
+        )
         result = await handler
         return str(result)
 
