@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-rag-ingestion"
+version = "0.1.0"
+description = "Local, open mirror of Google's Agent Retrieval idea: one-call ingestion (parse, segment, embed, store) and one-call hybrid search with page and timestamp citations — with every knob Google hides (chunk size, segmentation, embedding model, hybrid weights, reranking) visible and configurable, plus an eval that shows what those knobs do."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "litellm",
+    "llama-index-core",
+    "llama-index-llms-litellm",
+    "pypdf",
+    "python-docx",
+    "numpy",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "reportlab"]
+demo = ["reportlab"]
+video = ["faster-whisper"]
+
+[project.scripts]
+agent-rag-ingestion = "agent_rag_ingestion.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
