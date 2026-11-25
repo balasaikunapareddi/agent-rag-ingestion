@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ask = sub.add_parser("ask", help="ask the agent (needs an LLM key)")
     p_ask.add_argument("question")
     p_ask.add_argument("--top-k", type=int, default=5)
+    p_ask.add_argument("--rerank", action="store_true")
 
     sub.add_parser("stats", help="store statistics")
 
@@ -78,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps([h.as_dict() for h in hits], indent=2))
             return 0
         if args.cmd == "ask":
-            agent = RagAgent(store, top_k=args.top_k)
+            agent = RagAgent(store, top_k=args.top_k, rerank=args.rerank)
             answer = agent.ask(args.question)
             print(answer.text)
             return 0

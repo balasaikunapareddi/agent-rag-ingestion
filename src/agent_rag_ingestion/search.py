@@ -68,6 +68,8 @@ def _fmt_time(seconds: float | None) -> str:
     if seconds is None:
         return "?"
     total = int(round(seconds))
+    if total >= 3600:
+        return f"{total // 3600}:{(total % 3600) // 60:02d}:{total % 60:02d}"
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
@@ -81,6 +83,13 @@ def _normalize(values: list[float]) -> list[float]:
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
+    if len(a) != len(b):
+        # Almost always means the embedding model changed against an
+        # existing store. Fail loudly instead of scoring garbage.
+        raise ValueError(
+            f"embedding dimension mismatch: query has {len(a)}, "
+            f"stored segment has {len(b)} — re-ingest with one model"
+        )
     dot = sum(x * y for x, y in zip(a, b))
     na = sum(x * x for x in a) ** 0.5 or 1.0
     nb = sum(y * y for y in b) ** 0.5 or 1.0
@@ -96,6 +105,13 @@ def hybrid_search(
     bm25_weight: float = 0.3,
 ) -> list[SearchHit]:
     """Fuse vector and BM25 rankings over pre-filtered segment rows."""
+    if top_k < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+    if semantic_weight < 0 or bm25_weight < 0:
+        raise ValueError(
+            f"fusion weights must be >= 0, got semantic={semantic_weight}, "
+            f"bm25={bm25_weight}"
+        )
     if not rows:
         return []
     bm25 = BM25Index([r.text for r in rows])
@@ -106,13 +122,23 @@ def hybrid_search(
         ]
     else:
         sem_raw = [0.0] * len(rows)
-    sem_n = _normalize(sem_raw)
-    bm25_n = _normalize(bm25_raw)
+    # Relevance floor: a segment with no signal at all — no lexical overlap
+    # and no positive semantic similarity — is not a hit, however empty the
+    # store is. Without this, search returns *something* for every query
+    # and "the documents don't contain the answer" can never be detected.
+    candidates = [
+        i for i in range(len(rows)) if sem_raw[i] > 0 or bm25_raw[i] > 0
+    ]
+    if not candidates:
+        return []
+    sem_n = _normalize([sem_raw[i] for i in candidates])
+    bm25_n = _normalize([bm25_raw[i] for i in candidates])
     total_w = (semantic_weight + bm25_weight) or 1.0
     hits: list[SearchHit] = []
-    for i, row in enumerate(rows):
+    for j, i in enumerate(candidates):
+        row = rows[i]
         fused = (
-            semantic_weight * sem_n[i] + bm25_weight * bm25_n[i]
+            semantic_weight * sem_n[j] + bm25_weight * bm25_n[j]
         ) / total_w
         hits.append(
             SearchHit(

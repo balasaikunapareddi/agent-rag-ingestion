@@ -30,6 +30,12 @@ def test_token_window_overlap():
     no_overlap = segment_document(doc, strategy="token-window", chunk_tokens=50, overlap_tokens=0)
     with_overlap = segment_document(doc, strategy="token-window", chunk_tokens=50, overlap_tokens=20)
     assert len(with_overlap) > len(no_overlap)
+    # The overlap must be real repeated text, not just more segments: the
+    # first two overlapped segments share the 20 overlap tokens.
+    from agent_rag_ingestion.tokenizer import tokenize
+
+    shared = set(tokenize(with_overlap[0].text)) & set(tokenize(with_overlap[1].text))
+    assert len(shared) >= 20
 
 
 def test_per_page_one_segment_per_page():

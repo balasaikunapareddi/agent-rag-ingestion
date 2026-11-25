@@ -22,7 +22,12 @@ from pathlib import Path
 import numpy as np
 
 from .embeddings import Embedder, default_embedder
-from .parsers import SUPPORTED_DOC_EXTS, SUPPORTED_MEDIA_EXTS, file_sha256, parse_document
+from .parsers import (
+    SUPPORTED_DOC_EXTS,
+    SUPPORTED_MEDIA_EXTS,
+    bytes_sha256,
+    parse_document_bytes,
+)
 from .search import SearchHit, SegmentRow, hybrid_search
 from .segmentation import segment_document, window_timed_segments
 
@@ -81,6 +86,15 @@ class RagStore:
         overlap_tokens: int = 40,
         window_seconds: float = 30.0,
     ):
+        if chunk_tokens < 1:
+            raise ValueError(f"chunk_tokens must be >= 1, got {chunk_tokens}")
+        if not 0 <= overlap_tokens < chunk_tokens:
+            raise ValueError(
+                "overlap_tokens must satisfy 0 <= overlap < chunk_tokens, "
+                f"got overlap={overlap_tokens}, chunk={chunk_tokens}"
+            )
+        if window_seconds <= 0:
+            raise ValueError(f"window_seconds must be > 0, got {window_seconds}")
         self.db_path = Path(path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder or default_embedder()
@@ -106,12 +120,16 @@ class RagStore:
         report = IngestReport()
         files = self._collect_files(src)
         with self._lock:
-            for file_path in files:
+            for file_path, display_name in files:
+                # One transaction per file: a failure mid-file rolls back
+                # that file only, so a failed re-ingest can never destroy
+                # the previously stored version.
                 try:
-                    self._ingest_file(file_path, metadata or {}, report)
+                    self._ingest_file(file_path, display_name, metadata or {}, report)
+                    self._conn.commit()
                 except Exception as exc:  # one bad file must not sink the batch
+                    self._conn.rollback()
                     report.failed[file_path.name] = f"{type(exc).__name__}: {exc}"
-            self._conn.commit()
         return report
 
     def search(
@@ -146,9 +164,10 @@ class RagStore:
         return hits[:top_k]
 
     def stats(self) -> dict:
-        cur = self._conn.cursor()
-        docs = cur.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        segs = cur.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
+        with self._lock:
+            cur = self._conn.cursor()
+            docs = cur.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+            segs = cur.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
         return {
             "documents": docs,
             "segments": segs,
@@ -159,11 +178,13 @@ class RagStore:
         }
 
     def list_documents(self) -> list[dict]:
-        cur = self._conn.cursor()
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                "SELECT name, kind, metadata, page_count FROM documents ORDER BY name"
+            ).fetchall()
         out = []
-        for row in cur.execute(
-            "SELECT name, kind, metadata, page_count FROM documents ORDER BY name"
-        ):
+        for row in rows:
             out.append(
                 {
                     "name": row[0],
@@ -175,28 +196,56 @@ class RagStore:
         return out
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     # ------------------------------------------------------------- internal
 
-    def _collect_files(self, src: Path) -> list[Path]:
+    def _collect_files(self, src: Path) -> list[tuple[Path, str]]:
+        """Files to ingest, each with its citation display name.
+
+        The display name is the path relative to the ingested directory
+        (just the file name for a single-file ingest), so two files with
+        the same name in different subfolders cite unambiguously.
+        Symlinks inside a directory are not followed: a directory ingest
+        must not pull in content from outside the tree it was pointed at.
+        A directly named file is always honoured, symlink or not — the
+        caller pointed at it explicitly.
+        """
         if src.is_file():
-            return [src]
+            return [(src, src.name)]
         if src.is_dir():
             exts = SUPPORTED_DOC_EXTS | SUPPORTED_MEDIA_EXTS
             return sorted(
-                p for p in src.rglob("*") if p.is_file() and p.suffix.lower() in exts
+                (p, str(p.relative_to(src)))
+                for p in src.rglob("*")
+                if p.is_file()
+                and not p.is_symlink()
+                and p.suffix.lower() in exts
             )
         raise FileNotFoundError(f"No such file or directory: {src}")
 
-    def _ingest_file(self, path: Path, metadata: dict, report: IngestReport) -> None:
-        digest = file_sha256(path)
+    def _ingest_file(
+        self, path: Path, display_name: str, metadata: dict, report: IngestReport
+    ) -> None:
+        # Read the bytes once: the stored hash covers exactly the bytes
+        # that get parsed, so a file changing mid-ingest cannot leave the
+        # store holding segments that don't match their recorded hash.
+        data = path.read_bytes()
+        digest = bytes_sha256(data)
         key = str(path.resolve())
         cur = self._conn.cursor()
         existing = cur.execute(
-            "SELECT id, sha256 FROM documents WHERE path = ?", (key,)
+            "SELECT id, sha256, metadata FROM documents WHERE path = ?", (key,)
         ).fetchone()
         if existing and existing[1] == digest:
+            # Unchanged content: skip — but metadata passed this time is
+            # not silently dropped; a changed metadata dict is applied.
+            if metadata and json.loads(existing[2]) != metadata:
+                cur.execute(
+                    "UPDATE documents SET metadata = ? WHERE id = ?",
+                    (json.dumps(metadata), existing[0]),
+                )
             report.skipped.append(path.name)
             return
 
@@ -204,7 +253,7 @@ class RagStore:
         if ext in SUPPORTED_MEDIA_EXTS:
             segments, kind, page_count = self._prepare_media(path)
         else:
-            doc = parse_document(path)
+            doc = parse_document_bytes(path.name, data)
             segments = segment_document(
                 doc,
                 strategy=self.strategy,
@@ -216,6 +265,18 @@ class RagStore:
         embeddings = (
             self.embedder.embed([s.text for s in segments]) if segments else []
         )
+        # A short or ragged embedder response must fail loudly here, not
+        # silently store a prefix of the segments (or garbage vectors).
+        if len(embeddings) != len(segments):
+            raise ValueError(
+                f"embedder returned {len(embeddings)} vectors for "
+                f"{len(segments)} segments"
+            )
+        dims = {len(e) for e in embeddings if e is not None}
+        if len(dims) > 1:
+            raise ValueError(
+                f"embedder returned inconsistent dimensions: {sorted(dims)}"
+            )
 
         if existing:
             cur.execute("DELETE FROM segments WHERE doc_id = ?", (existing[0],))
@@ -229,7 +290,7 @@ class RagStore:
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 key,
-                path.name,
+                display_name,
                 digest,
                 kind,
                 json.dumps(metadata),
@@ -238,6 +299,7 @@ class RagStore:
             ),
         )
         doc_id = cur.lastrowid
+        inserted = 0
         for idx, (seg, emb) in enumerate(zip(segments, embeddings)):
             blob = (
                 np.asarray(emb, dtype=np.float32).tobytes() if emb is not None else None
@@ -258,7 +320,8 @@ class RagStore:
                     blob,
                 ),
             )
-        report.segments_added += len(segments)
+            inserted += 1
+        report.segments_added += inserted
 
     def _prepare_media(self, path: Path):
         from .video import transcribe

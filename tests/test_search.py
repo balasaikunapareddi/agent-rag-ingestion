@@ -22,7 +22,9 @@ def test_search_finds_fact_on_right_page(store: RagStore, corpus_dir: Path):
 def test_search_returns_both_signal_scores(store: RagStore, corpus_dir: Path):
     _ingested(store, corpus_dir)
     hit = store.search("headcount employees", top_k=1)[0]
-    assert hit.semantic_score != 0.0 or hit.bm25_score != 0.0
+    # Both signals must be alive on a matching query — an "or" here would
+    # pass with one half of the hybrid search completely dead.
+    assert hit.semantic_score > 0.0 and hit.bm25_score > 0.0
     assert 0.0 <= hit.score <= 1.0
 
 

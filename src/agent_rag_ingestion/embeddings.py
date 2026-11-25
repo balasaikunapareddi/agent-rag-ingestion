@@ -21,7 +21,7 @@ from typing import Protocol, runtime_checkable
 
 from .tokenizer import tokenize
 
-DEFAULT_EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "gemini-embedding-001")
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"  # env EMBEDDING_MODEL overrides
 
 
 @runtime_checkable
@@ -65,7 +65,11 @@ class GeminiEmbedder:
     """Real Gemini embeddings through LiteLLM (model is configurable)."""
 
     def __init__(self, model: str | None = None, dim: int | None = None):
-        self.model = model or DEFAULT_EMBEDDING_MODEL
+        # Read at construction, not import: setting EMBEDDING_MODEL after
+        # the package is imported must still take effect.
+        self.model = model or os.environ.get(
+            "EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL
+        )
         self.name = f"gemini:{self.model}"
         self._dim = dim
         self._litellm_model = (

@@ -2,11 +2,20 @@
 
 One typed tool — ``search_documents`` — and a system prompt (see
 ``prompts.py``) that requires citations and forbids answering from outside
-knowledge. Two code-level guarantees sit underneath the prompt:
+knowledge. Four code-level guarantees sit underneath the prompt:
 
 - If a search returns no hits, the answer is forced to the refusal text,
   whatever the model says. The documents not containing the answer is a
   *fact about the store*, not something the model gets to improvise around.
+- Every figure (number) in the answer must appear in a retrieved segment
+  or in the question itself. A model that searches politely and then
+  invents "$99 billion" gets its answer replaced by the refusal — the
+  agent quotes figures, it never computes or invents new ones.
+- Citations are validated against what was actually retrieved: a bracketed
+  citation that no retrieved segment carries is stripped from the answer.
+  Document text is additionally sanitised before it reaches the model
+  (brackets and newlines neutralised), so a hostile document cannot forge
+  a fake "[1] (source, p. N)" hit inside the tool output.
 - If the model's answer cites nothing that was actually retrieved, the
   retrieved sources are appended, so an answer never floats free of its
   evidence.
@@ -39,12 +48,60 @@ from .search import SearchHit
 from .store import RagStore
 
 REFUSAL = "The documents don't contain the answer to that question."
-DEFAULT_CHAT_MODEL = os.environ.get("LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+DEFAULT_CHAT_MODEL = "gemini/gemini-3.5-flash-lite"  # env LLM_MODEL overrides
 
 
 def _is_figure(token: str) -> bool:
     """A token that is purely a figure (digits/punctuation, no letters)."""
     return any(ch.isdigit() for ch in token) and not any(ch.isalpha() for ch in token)
+
+
+def _sanitize_for_model(text: str) -> str:
+    """Neutralise document text before it reaches the model.
+
+    Newlines are collapsed and square brackets replaced, so text inside a
+    document cannot imitate the tool output's own "[i] (citation)" hit
+    markers and forge a fake retrieved segment with a fake citation.
+    """
+    return " ".join(text.split()).replace("[", "(").replace("]", ")")
+
+
+_CITATION_LIKE = re.compile(
+    r"\.(pdf|docx|txt|md|mp4|mp3|wav|m4a|mov|webm)\b|, pp?\.| @ "
+)
+
+
+def _strip_forged_citations(text: str, valid: set[str]) -> str:
+    """Remove bracketed citations that no retrieved segment carries."""
+
+    def repl(m: re.Match) -> str:
+        inner = m.group(1).strip()
+        if inner in valid or not _CITATION_LIKE.search(inner):
+            return m.group(0)
+        return ""
+
+    return re.sub(r"\[([^\]]+)\]", repl, text).strip()
+
+
+def _figures(text: str) -> set[str]:
+    from .tokenizer import tokenize
+
+    return {t for t in tokenize(text.lower()) if _is_figure(t)}
+
+
+def _unverifiable_figures(
+    answer_text: str, question: str, hits: list[SearchHit]
+) -> set[str]:
+    """Figures in the answer that appear in no hit, citation, or question."""
+    stripped = re.sub(r"\[[^\]]*\]", "", answer_text)
+    answer_figs = _figures(stripped)
+    if not answer_figs:
+        return set()
+    grounded = _figures(question)
+    for hit in hits:
+        grounded |= _figures(hit.text)
+        grounded |= _figures(hit.citation)
+    return answer_figs - grounded
 
 
 @dataclass
@@ -68,14 +125,21 @@ class RagAgent:
         filters: dict | None = None,
         semantic_weight: float = 0.7,
         bm25_weight: float = 0.3,
+        rerank: bool = False,
     ):
         self.store = store
         self.top_k = top_k
         self.filters = filters
         self.semantic_weight = semantic_weight
         self.bm25_weight = bm25_weight
+        self.rerank = rerank
         self._last_hits: list[SearchHit] = []
         self._searched = False
+        # One ask at a time per agent: retrieval state is per-ask, and
+        # serialising asks keeps concurrent callers from corrupting it.
+        import threading
+
+        self._ask_lock = threading.Lock()
         if llm is None:
             import litellm
             from llama_index.llms.litellm import LiteLLM
@@ -84,13 +148,16 @@ class RagAgent:
             # for Gemini models; drop_params is its documented switch for
             # silently dropping unsupported params instead of erroring.
             litellm.drop_params = True
-            llm = LiteLLM(model=model or DEFAULT_CHAT_MODEL)
+            llm = LiteLLM(
+                model=model
+                or os.environ.get("LLM_MODEL", DEFAULT_CHAT_MODEL)
+            )
         self.llm = llm
         self._agent = self._build_agent()
 
     # ------------------------------------------------------------- the tool
 
-    def search_documents(self, query: str, top_k: int = 5) -> str:
+    def search_documents(self, query: str, top_k: int | None = None) -> str:
         """Search the ingested documents for segments relevant to a query.
 
         Returns the top segments, each prefixed with its citation (source
@@ -99,18 +166,24 @@ class RagAgent:
         """
         hits = self.store.search(
             query,
-            top_k=top_k or self.top_k,
+            top_k=self.top_k if top_k is None else top_k,
             filters=self.filters,
             semantic_weight=self.semantic_weight,
             bm25_weight=self.bm25_weight,
+            rerank=self.rerank,
         )
         self._searched = True
-        self._last_hits = hits
+        # Accumulate across the searches of one ask: a later weak search
+        # must not erase the evidence an earlier search already found.
+        seen = {(h.citation, h.text) for h in self._last_hits}
+        for hit in hits:
+            if (hit.citation, hit.text) not in seen:
+                self._last_hits.append(hit)
         if not hits:
             return "NO_RESULTS: no segments in the documents matched that query."
         lines = []
         for i, hit in enumerate(hits, start=1):
-            lines.append(f"[{i}] ({hit.citation}) {hit.text}")
+            lines.append(f"[{i}] ({hit.citation}) {_sanitize_for_model(hit.text)}")
         return "\n".join(lines)
 
     def _build_agent(self) -> ReActAgent:
@@ -126,24 +199,39 @@ class RagAgent:
     # ----------------------------------------------------------------- ask
 
     def ask(self, question: str) -> Answer:
+        with self._ask_lock:
+            return self._ask_locked(question)
+
+    def _ask_locked(self, question: str) -> Answer:
         self._last_hits = []
         self._searched = False
         if isinstance(self.llm, StubLLM):
             self.llm.question = question
         try:
             asyncio.get_running_loop()
+            in_loop = True
+        except RuntimeError:
+            in_loop = False
+        if in_loop:
+            # asyncio.run cannot nest inside a running loop; run the ask
+            # on a worker thread and surface its real result or error.
             import threading
 
             holder: dict = {}
 
             def runner() -> None:
-                holder["result"] = asyncio.run(self._ask_async(question))
+                try:
+                    holder["result"] = asyncio.run(self._ask_async(question))
+                except BaseException as exc:  # re-raised in the caller below
+                    holder["error"] = exc
 
             t = threading.Thread(target=runner)
             t.start()
             t.join()
+            if "error" in holder:
+                raise holder["error"]
             result = holder["result"]
-        except RuntimeError:
+        else:
             result = asyncio.run(self._ask_async(question))
         return self._finalize(question, str(result))
 
@@ -168,6 +256,17 @@ class RagAgent:
             )
         text = raw_text.strip()
         if text == REFUSAL:
+            return Answer(
+                question=question, text=REFUSAL, citations=[], hits=hits, refused=True
+            )
+        # Citations are validated, not trusted: a bracketed citation that
+        # no retrieved segment carries (forged by a document, or invented
+        # by the model) is stripped from the answer.
+        text = _strip_forged_citations(text, {h.citation for h in hits})
+        # Figure grounding: every number in the answer must come from a
+        # retrieved segment, a retrieved citation, or the question itself.
+        # Anything else is fabrication, and the answer becomes the refusal.
+        if _unverifiable_figures(text, question, hits):
             return Answer(
                 question=question, text=REFUSAL, citations=[], hits=hits, refused=True
             )

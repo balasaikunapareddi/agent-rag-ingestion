@@ -129,12 +129,46 @@ def _segment_per_page(doc: ParsedDocument, chunk_tokens: int) -> list[Segment]:
     return segments
 
 
+def _split_long_utterance(item: TimedText, window_seconds: float) -> list[TimedText]:
+    """Split an utterance longer than the window into window-sized pieces.
+
+    Whisper usually emits short utterances, but a long monologue can arrive
+    as one 100-second block; without splitting, its "window" would be the
+    whole block and the timestamp citation uselessly wide. Words are
+    distributed across the pieces and times interpolated.
+    """
+    duration = item.end - item.start
+    words = item.text.split()
+    if duration <= window_seconds or len(words) < 2:
+        return [item]
+    import math
+
+    n = min(math.ceil(duration / window_seconds), len(words))
+    if n <= 1:
+        return [item]
+    per = math.ceil(len(words) / n)
+    pieces: list[TimedText] = []
+    for i in range(n):
+        part = words[i * per : (i + 1) * per]
+        if not part:
+            break
+        pieces.append(
+            TimedText(
+                start=item.start + duration * i / n,
+                end=item.start + duration * (i + 1) / n,
+                text=" ".join(part),
+            )
+        )
+    return pieces
+
+
 def window_timed_segments(
     timed: list[TimedText], window_seconds: float = 30.0
 ) -> list[Segment]:
     """Group transcript utterances into fixed time windows for citation."""
     if not timed:
         return []
+    timed = [p for item in timed for p in _split_long_utterance(item, window_seconds)]
     segments: list[Segment] = []
     bucket: list[TimedText] = []
     bucket_start = timed[0].start
@@ -150,7 +184,10 @@ def window_timed_segments(
             )
 
     for item in timed:
-        if bucket and item.start - bucket_start >= window_seconds:
+        # A new window starts when this utterance would end beyond the
+        # current window — so a segment never spans much more than
+        # window_seconds, and its timestamp citation stays tight.
+        if bucket and item.end - bucket_start > window_seconds:
             flush(bucket)
             bucket = []
             bucket_start = item.start

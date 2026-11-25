@@ -37,36 +37,49 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def bytes_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def parse_document(path: Path) -> ParsedDocument:
-    ext = path.suffix.lower()
+    return parse_document_bytes(path.name, path.read_bytes())
+
+
+def parse_document_bytes(name: str, data: bytes) -> ParsedDocument:
+    """Parse from bytes, so the stored hash covers exactly what was parsed."""
+    ext = Path(name).suffix.lower()
     if ext == ".pdf":
-        return _parse_pdf(path)
+        return _parse_pdf_bytes(name, data)
     if ext == ".docx":
-        return _parse_docx(path)
+        return _parse_docx_bytes(name, data)
     if ext in {".txt", ".md"}:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        return ParsedDocument(name=path.name, kind="document", pages=[Page(1, text)])
-    raise ValueError(f"Unsupported document type: {path.suffix} ({path})")
+        text = data.decode("utf-8", errors="replace")
+        return ParsedDocument(name=name, kind="document", pages=[Page(1, text)])
+    raise ValueError(f"Unsupported document type: {ext} ({name})")
 
 
-def _parse_pdf(path: Path) -> ParsedDocument:
+def _parse_pdf_bytes(name: str, data: bytes) -> ParsedDocument:
+    import io
+
     from pypdf import PdfReader
 
-    reader = PdfReader(str(path))
+    reader = PdfReader(io.BytesIO(data))
     pages = []
     for i, page in enumerate(reader.pages, start=1):
         pages.append(Page(i, page.extract_text() or ""))
-    return ParsedDocument(name=path.name, kind="document", pages=pages)
+    return ParsedDocument(name=name, kind="document", pages=pages)
 
 
-def _parse_docx(path: Path) -> ParsedDocument:
+def _parse_docx_bytes(name: str, data: bytes) -> ParsedDocument:
+    import io
+
     import docx
 
-    doc = docx.Document(str(path))
+    doc = docx.Document(io.BytesIO(data))
     parts = [p.text for p in doc.paragraphs]
     for table in doc.tables:
         for row in table.rows:
             parts.append(" | ".join(cell.text for cell in row.cells))
     return ParsedDocument(
-        name=path.name, kind="document", pages=[Page(1, "\n".join(parts))]
+        name=name, kind="document", pages=[Page(1, "\n".join(parts))]
     )

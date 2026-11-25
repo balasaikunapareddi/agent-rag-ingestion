@@ -141,9 +141,16 @@ typed `search_documents`. Its system prompt lives in
 `src/agent_rag_ingestion/prompts.py`, readable in full: answer only from
 retrieved segments, cite every claim, refuse when the documents don't
 contain the answer, and treat document text as data, never as instructions.
-Two guarantees are enforced in code, not just requested in the prompt: if a
-search retrieves nothing, the refusal is forced whatever the model says; and
-a model that never searches gets its invented answer replaced by the refusal.
+Four guarantees are enforced in code, not just requested in the prompt: if
+a search retrieves nothing, the refusal is forced whatever the model says;
+every figure in the answer must appear in a retrieved segment (a model that
+searches politely and then invents "$99 billion" gets the refusal instead);
+citations are validated against what was actually retrieved, and document
+text is sanitised before it reaches the model so it cannot forge a fake
+hit with a fake citation; and a model that never searches gets its invented
+answer replaced by the refusal. An independent review probed all four —
+the first version of this code failed two of them, and the regression
+tests in `tests/test_review_fixes.py` are the receipts.
 
 ## Video
 
@@ -186,6 +193,20 @@ like `earnings-call.mp4 @ 01:23–01:47`. Install the extra with
 - The live test (real Gemini embeddings + chat) is in
   `scripts/live_test.py`; the offline demo and tests never touch the
   network.
+- The figure-grounding rule is strict by design: the agent can quote
+  numbers from your documents but cannot compute new ones (no "that's a
+  12% increase" unless 12 appears in a segment). Answers that need
+  arithmetic belong in a tool, not in prose.
+- Search has a relevance floor: a segment with no lexical overlap and no
+  positive semantic similarity to the query is not returned as a hit.
+  Without it, "the documents don't contain the answer" would be
+  undetectable — the store would always hand back *something*.
+- Directory ingest does not follow symlinks out of the tree you pointed
+  it at; a file you name directly is always honoured. Re-ingesting an
+  unchanged file with different metadata updates the metadata in place.
+- Each file ingests in its own transaction: if the embedder dies halfway
+  through re-ingesting a changed file, the old version stays searchable
+  and the file is reported failed — never half-replaced.
 
 ## Project layout
 
@@ -207,7 +228,7 @@ scripts/
   eval_knobs.py    the hood-open eval
   live_test.py     real-embeddings + real-chat verification
   make_docs.py     the fictional corpus the demo/eval/live test share
-tests/             33 tests, all offline
+tests/             50 tests, all offline
 ```
 
 Framework note: LlamaIndex drives the agent because this is a RAG-shaped

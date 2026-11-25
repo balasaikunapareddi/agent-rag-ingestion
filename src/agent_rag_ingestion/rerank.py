@@ -14,12 +14,12 @@ import re
 from .prompts import RERANK_PROMPT
 from .search import SearchHit
 
-DEFAULT_CHAT_MODEL = os.environ.get("LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+DEFAULT_CHAT_MODEL = "gemini/gemini-3.5-flash-lite"  # env LLM_MODEL overrides
 
 
 class LLMReranker:
     def __init__(self, model: str | None = None):
-        self.model = model or DEFAULT_CHAT_MODEL
+        self.model = model or os.environ.get("LLM_MODEL", DEFAULT_CHAT_MODEL)
 
     def rerank(
         self, query: str, hits: list[SearchHit], top_k: int
