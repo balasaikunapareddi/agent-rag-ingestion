@@ -32,7 +32,7 @@ lives — a bad chunk boundary or the wrong embedding model quietly caps how
 good every answer can be.
 
 Google's answer is to hide the pipeline inside one API call. That is
-genuinely convenient, and the LinkedIn discussion around the launch named
+genuinely convenient, and the discussion around the launch named
 the trade in one line: *the pipeline didn't disappear, it got hidden.* Fixed
 chunking. A fixed embedding model. A backing store you can't inspect. When
 retrieval quality drops, you get to wonder which of the hidden choices did
